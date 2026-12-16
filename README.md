@@ -43,3 +43,8 @@ hover = highlight the path and children · drag nodes/background · wheel zoom �
 ## Host / register
 Hosted on GitHub Pages (repo `nick-ice/sigma-network-graph`). Pushing to `main` redeploys. Registered in csm-staging
 via `POST /v2/plugins`; the plugin `url` is set-once, the file content can change freely.
+
+## Large hierarchies
+
+- **Paged data:** Sigma sends element data in chunks (~25k data points). The plugin loads every chunk (`subscribeToIncrementalElementData` + `fetchMoreElementData`) and shows "Loading hierarchy… N of M rows" until complete. Bind only the columns you need (extra *Detail columns* multiply the data points and the number of pages).
+- **Max children per node** (editor field, default 30): a node with more children shows its largest by value plus a dashed "+N more" bubble; click it to reveal the next batch.

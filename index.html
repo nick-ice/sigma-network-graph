@@ -104,7 +104,7 @@
     byId: {}, list: [], roots: [], vis: [], sig: '', groups: [],
     alpha: 0, running: false, view: { k: 1, x: 0, y: 0 }, userMoved: false,
     w: 0, h: 0, dpr: 1, selected: null, hover: null,
-    opts: { labels: true, accordion: false }, cfg: {}, raw: null, colMeta: null, infoId: null,
+    opts: { labels: true, accordion: false, maxChildren: 30 }, cfg: {}, raw: null, colMeta: null, infoId: null,
     theme: { bg: '#ffffff', fg: '#111827', muted: '#6b7280', dark: false }, hint: '', maxV: 0
   };
 
@@ -142,7 +142,7 @@
         pid: (r.pid === null || r.pid === undefined || r.pid === '') ? null : String(r.pid),
         value: isFinite(v) && r.value !== null && r.value !== '' ? v : null, group: r.group, ri: r.ri, extra: r.extra || null,
         children: [], parent: null, depth: 0, root: null, bi: 0, desc: 0, expanded: false, vis: false,
-        x: 0, y: 0, vx: 0, vy: 0, fx: null, fy: null, r: 10 };
+        x: 0, y: 0, vx: 0, vy: 0, fx: null, fy: null, r: 10, shown: 30, more: null };
       byId[id] = n; list.push(n);
     });
     list.forEach(function (n) { n.parent = (n.pid !== null && n.pid !== n.id && byId[n.pid]) ? byId[n.pid] : null; });
@@ -151,7 +151,10 @@
       while (c) { if (seen[c.id]) { c.parent = null; break; } seen[c.id] = true; c = c.parent; }
     });
     list.forEach(function (n) { if (n.parent) n.parent.children.push(n); });
+    var cmp = function (a, b) { return ((b.value || 0) - (a.value || 0)) || a.label.localeCompare(b.label); };
+    list.forEach(function (n) { n.children.sort(cmp); });
     var roots = list.filter(function (n) { return !n.parent; });
+    roots.sort(cmp);
     var order = [];
     roots.forEach(function (rt, i) { rt.bi = i; rt.root = rt; rt.depth = 0; });
     var q = roots.slice();
@@ -175,18 +178,30 @@
       // size scales within each level (so a root isn't dwarfed by a big leaf): rmin..rmax per depth
       var lo = n.depth === 0 ? 18 : n.depth === 1 ? 10 : 8, hi = n.depth === 0 ? 30 : n.depth === 1 ? 21 : 17, md = maxByDepth[n.depth] || 0;
       n.r = md > 0 && n.value !== null ? lo + (hi - lo) * Math.sqrt(Math.max(0, n.value) / md) : base;
+      n.shown = state.opts.maxChildren;
       n.expanded = n.children.length > 0 && (prevExpanded ? !!prevExpanded[n.id] : n.depth < initialDepth - 1);
     });
     return { byId: byId, list: list, roots: roots };
   }
 
   // ---------------------------------------------------------- visibility
+  function moreNode(p, rem) {      // synthetic "+N more" bubble that reveals the next batch of children
+    var m = p.more;
+    if (!m) m = p.more = { id: '__more__' + p.id, isMore: true, parent: p, children: [], depth: p.depth + 1, root: p.root, bi: p.bi,
+      group: null, value: null, desc: 0, expanded: false, vis: true, x: p.x, y: p.y, vx: 0, vy: 0, fx: null, fy: null, r: 13, extra: null };
+    m.label = '+' + rem.toLocaleString() + ' more'; m.rem = rem;
+    return m;
+  }
   function computeVisible() {
     var prev = {}; state.vis.forEach(function (n) { prev[n.id] = true; });
     var out = [], stack = state.roots.slice().reverse();
     while (stack.length) {
       var n = stack.pop(); out.push(n);
-      if (n.expanded) for (var i = n.children.length - 1; i >= 0; i--) stack.push(n.children[i]);
+      if (n.expanded) {
+        var shown = Math.min(n.children.length, n.shown);
+        if (n.children.length > shown) stack.push(moreNode(n, n.children.length - shown));
+        for (var i = shown - 1; i >= 0; i--) stack.push(n.children[i]);
+      }
     }
     var fresh = out.filter(function (n) { return !prev[n.id]; });
     state.list.forEach(function (n) { n.vis = false; });
@@ -209,9 +224,10 @@
       var base = Math.atan2(p.y - gy, p.x - gx);
       if (!isFinite(base) || (p.x === gx && p.y === gy)) base = Math.random() * 6.2832;
       var spread = Math.min(5.2, 0.62 * k);
+      var arc = kids.reduce(function (sum, c) { return sum + 2 * c.r + 10; }, 0), rNeed = arc / Math.max(spread, 0.5);
       kids.forEach(function (c, i) {
         var a = k === 1 ? base : base + (i - (k - 1) / 2) * (spread / (k - 1));
-        var d = p.r + c.r + 24;
+        var d = Math.max(p.r + c.r + 24, rNeed);
         c.x = p.x + Math.cos(a) * d; c.y = p.y + Math.sin(a) * d; c.vx = c.vy = 0;
       });
     });
@@ -256,7 +272,10 @@
       var m = V[i];
       m.vx -= m.x * 0.006 * a; m.vy -= m.y * 0.006 * a;
       if (m.fx !== null) { m.x = m.fx; m.y = m.fy; m.vx = m.vy = 0; continue; }
-      m.vx *= 0.62; m.vy *= 0.62; m.x += m.vx; m.y += m.vy;
+      m.vx *= 0.62; m.vy *= 0.62;
+      var sp = Math.sqrt(m.vx * m.vx + m.vy * m.vy); if (sp > 40) { m.vx *= 40 / sp; m.vy *= 40 / sp; }
+      m.x += m.vx; m.y += m.vy;
+      if (!isFinite(m.x) || !isFinite(m.y)) { var pp = m.parent || { x: 0, y: 0 }; m.x = (pp.x || 0) + Math.random() * 10; m.y = (pp.y || 0) + Math.random() * 10; m.vx = m.vy = 0; }
     }
     state.alpha *= 0.985;
   }
@@ -332,7 +351,7 @@
     for (i = 0; i < V.length; i++) {
       var c = V[i], p = c.parent;
       if (!p || !p.vis) continue;
-      var dim = inFocus && !(inFocus[c.id] && inFocus[p.id]);
+      var dim = inFocus && !((inFocus[c.id] || c.isMore) && inFocus[p.id]);
       ctx.globalAlpha = dim ? 0.12 : 0.65;
       ctx.strokeStyle = baseColor(c); ctx.lineWidth = Math.max(1, 2.6 - c.depth * 0.5) / Math.max(1, v.k * 0.7);
       ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(c.x, c.y); ctx.stroke();
@@ -340,9 +359,15 @@
 
     // bubbles
     for (i = 0; i < V.length; i++) {
-      var n = V[i], dimN = inFocus && !inFocus[n.id];
+      var n = V[i], dimN = inFocus && !inFocus[n.id] && !(n.isMore && inFocus[n.parent.id]);
       ctx.globalAlpha = dimN ? 0.2 : 1;
       ctx.fillStyle = nodeColor(n);
+      if (n.isMore) {
+        ctx.globalAlpha = dimN ? 0.12 : 0.45; ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, 6.2832); ctx.fill();
+        ctx.globalAlpha = dimN ? 0.2 : 1; ctx.setLineDash([3 / v.k, 3 / v.k]); ctx.lineWidth = 1.6 / v.k; ctx.strokeStyle = baseColor(n);
+        ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, 6.2832); ctx.stroke(); ctx.setLineDash([]);
+        continue;
+      }
       ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, 6.2832); ctx.fill();
       var hasKids = n.children.length > 0;
       if (hasKids && !n.expanded) {                     // collapsed: dashed ring + count badge
@@ -375,8 +400,8 @@
       ctx.textAlign = 'center'; ctx.textBaseline = 'top';
       for (i = 0; i < V.length; i++) {
         var m = V[i], hi = inFocus && inFocus[m.id];
-        if (many && !(m.depth <= 1 || hi || v.k >= 1.2 || state.selected === m.id)) continue;
-        if (inFocus && !hi) continue;
+        if (many && !(m.depth <= 1 || hi || v.k >= 1.2 || state.selected === m.id || m.isMore)) continue;
+        if (inFocus && !hi && !(m.isMore && inFocus[m.parent.id])) continue;
         var fs = (m.depth === 0 ? 13 : 11) / v.k;
         ctx.font = (m.depth === 0 ? '600 ' : '') + fs + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
         ctx.fillStyle = T.fg; ctx.fillText(m.label, m.x, m.y + m.r + 5 / v.k);
@@ -399,7 +424,7 @@
     refresh({});
   }
 
-  function reveal(n) { var a = n.parent; while (a) { a.expanded = true; a = a.parent; } }
+  function reveal(n) { var c = n, a = n.parent; while (a) { a.expanded = true; var i = a.children.indexOf(c); if (i >= a.shown) a.shown = i + 1; c = a; a = a.parent; } }
 
   function collapseAll() { state.list.forEach(function (n) { n.expanded = false; }); refresh({}); state.userMoved = false; }
 
@@ -522,6 +547,7 @@
     tipEl.textContent = '';
     var b = document.createElement('b'); b.textContent = n.label; tipEl.appendChild(b);
     var s = document.createElement('small');
+    if (n.isMore) { s.textContent = 'Click to show the next ' + Math.min(n.rem, state.opts.maxChildren) + ' (largest first)'; tipEl.appendChild(s); tipEl.style.display = 'block'; tipEl.style.left = (px + 14) + 'px'; tipEl.style.top = (py + 14) + 'px'; return; }
     var parts = [pathOf(n).map(function (a) { return a.label; }).join(' › ')];
     parts.push(n.children.length ? (n.children.length + ' child' + (n.children.length === 1 ? '' : 'ren') + ' · ' + n.desc + ' total below · click to ' + (n.expanded ? 'collapse' : 'expand')) : 'leaf');
     if (n.value !== null) parts.push('value ' + Number(n.value).toLocaleString());
@@ -560,6 +586,7 @@
     dragNode = null; panning = false; cv.classList.remove('dragging');
     if (moved <= 4) {
       if (wasNode) {
+        if (wasNode.isMore) { wasNode.parent.shown += state.opts.maxChildren; refresh({}); return; }
         var already = state.selected === wasNode.id;
         if (wasNode.children.length) { toggle(wasNode); choose(wasNode.id); }       // select + expand/collapse
         else choose(already ? null : wasNode.id);                                   // leaf: toggle selection
@@ -688,6 +715,7 @@
       { name: 'valueCol', type: 'column', source: 'source', allowMultiple: false, allowedTypes: ['number', 'integer'], label: 'Bubble size (optional)' },
       { name: 'groupCol', type: 'column', source: 'source', allowMultiple: false, label: 'Color by group (optional)' },
       { name: 'detailCols', type: 'column', source: 'source', allowMultiple: true, label: 'Detail columns (shown in the ⓘ card)' },
+      { name: 'maxChildren', type: 'text', label: 'Max children shown per node (rest behind "+N more")', defaultValue: '30' },
       { name: 'initialDepth', type: 'text', label: 'Levels shown at start (1 = roots only)', defaultValue: '1' },
       { name: 'accordion', type: 'toggle', label: 'Collapse siblings when expanding', defaultValue: false },
       { name: 'showLabels', type: 'toggle', label: 'Show labels', defaultValue: true },
@@ -697,10 +725,13 @@
       { name: 'onReset', type: 'action-effect', label: 'Collapse all + clear (from workbook)' }
     ]);
 
+    var acc = null, finTimer = null;
     var curSource = null, unsubData = null, unsubCols = null, curVar = null, unsubVar = null, curEff = null, unsubEff = null;
     client.config.subscribe(function (cfg) {
       cfg = cfg || {}; state.cfg = cfg;
       state.opts.labels = cfg.showLabels !== false; state.opts.accordion = cfg.accordion === true;
+      var mc = parseInt(cfg.maxChildren, 10); if (!(mc >= 5)) mc = 30;
+      if (mc !== state.opts.maxChildren) { state.opts.maxChildren = mc; state.list.forEach(function (n) { n.shown = mc; }); if (state.list.length) refresh({}); }
       if (cfg.selected !== curVar) {
         unsubSafe(unsubVar); unsubVar = null; curVar = cfg.selected || null;
         if (curVar) unsubVar = client.config.subscribeToWorkbookVariable(curVar, function (raw) {
@@ -718,9 +749,29 @@
       if (cfg.source !== curSource) {
         unsubSafe(unsubData); unsubData = null; unsubSafe(unsubCols); unsubCols = null; curSource = cfg.source || null; state.raw = null; state.colMeta = null;
         if (curSource) unsubCols = client.elements.subscribeToElementColumns(curSource, function (m) { state.colMeta = m; });
-        if (curSource) unsubData = client.elements.subscribeToElementData(curSource, function (data) {
-          state.raw = data; try { rebuildFromRaw(); if (state.infoId && !(state.byId[state.infoId] && state.byId[state.infoId].vis)) closeInfo(); } catch (e) { setHint('Error: ' + e.message); }
-        });
+        acc = null; clearTimeout(finTimer);
+        if (curSource) {
+          var src = curSource;
+          var finalize = function () {
+            clearTimeout(finTimer); state.raw = acc;
+            try { rebuildFromRaw(); if (state.infoId && !(state.byId[state.infoId] && state.byId[state.infoId].vis)) closeInfo(); } catch (e) { setHint('Error: ' + e.message); }
+          };
+          // Sigma delivers element data in pages of ~25k data points: accumulate every page, then build once.
+          unsubData = client.elements.subscribeToIncrementalElementData(src, function (chunk) {
+            if (!chunk || !chunk.data) return;
+            var d = chunk.data, keys = Object.keys(d);
+            var curLen = acc && keys.length && acc[keys[0]] ? acc[keys[0]].length : 0;
+            if (chunk.offset === 0 || !acc) { acc = {}; keys.forEach(function (k) { acc[k] = (d[k] || []).slice(); }); }
+            else if (chunk.offset === curLen) keys.forEach(function (k) { acc[k] = (acc[k] || []).concat(d[k] || []); });
+            else return;                                         // non-contiguous chunk: ignore
+            var rows = keys.length ? acc[keys[0]].length : 0;
+            clearTimeout(finTimer);
+            if (chunk.isComplete) { finalize(); return; }
+            setHint('Loading hierarchy… ' + rows.toLocaleString() + (chunk.totalRows ? ' of ' + chunk.totalRows.toLocaleString() : '') + ' rows');
+            client.elements.fetchMoreElementData(src);
+            finTimer = setTimeout(finalize, 3000);               // hosts that never signal completion: stop when pages stop arriving
+          });
+        }
       }
       rebuildFromRaw();
     });
@@ -734,7 +785,7 @@
   new ResizeObserver(function () { resize(); }).observe(rootEl);
   resize();
   rebuildFromRaw();
-  window.__hb = { state: state, toggle: toggle, choose: choose };   // handy for local debugging
+  window.__hb = { state: state, toggle: toggle, choose: choose, rebuild: rebuildFromRaw, applyRows: applyRows };   // handy for local debugging
 })();
 </script>
 </body>
