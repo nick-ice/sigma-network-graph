@@ -21,6 +21,7 @@ Depth can vary per branch.
 | Source | element | the hierarchy table |
 | Node ID / Parent ID | columns | required |
 | Label, Bubble size, Color by group | columns, optional | size by a number; color defaults to the root branch |
+| Detail columns | columns (multi), optional | extra fields shown in the ⓘ detail card |
 | Levels shown at start | text (default 1) | 1 = roots only, 2 = roots expanded, ... |
 | Collapse siblings when expanding | toggle | accordion mode |
 | Show labels | toggle | |
@@ -32,7 +33,7 @@ Depth can vary per branch.
 ## Interactions
 Click bubble = select + expand/collapse (leaf = select only) · click background = clear selection ·
 hover = highlight the path and children · drag nodes/background · wheel zoom · double-click background or **Fit** = refit ·
-**Collapse all** · search any node (any depth): opens its path and selects it · breadcrumb at bottom-left (click an ancestor to select it).
+**ⓘ icon** on the hovered/selected bubble opens a detail card (level, children, total below, value + your detail columns; Esc or ✕ closes) · **Collapse all** · search any node (any depth): opens its path and selects it · breadcrumb at bottom-left (click an ancestor to select it).
 
 ## Wiring the filter in the workbook
 1. Add a **text control**, bind the plugin's *Selected node ID* to it.
