@@ -163,12 +163,18 @@
       var m = order[i]; m.desc = 0;
       m.children.forEach(function (c) { m.desc += 1 + c.desc; });
     }
-    var maxV = 0; list.forEach(function (n) { if (n.value !== null && n.value > maxV) maxV = n.value; });
+    var maxV = 0, maxByDepth = {};
+    list.forEach(function (n) {
+      if (n.value !== null && n.value > maxV) maxV = n.value;
+      if (n.value !== null && n.value > (maxByDepth[n.depth] || 0)) maxByDepth[n.depth] = n.value;
+    });
     var gset = {}; list.forEach(function (n) { if (n.group !== null && n.group !== undefined) gset[n.group] = true; });
     state.groups = Object.keys(gset).sort(); state.maxV = maxV;
     list.forEach(function (n) {
       var base = n.depth === 0 ? 24 : n.depth === 1 ? 17 : n.depth === 2 ? 13 : 10;
-      n.r = maxV > 0 && n.value !== null ? 7 + 19 * Math.sqrt(Math.max(0, n.value) / maxV) : base;
+      // size scales within each level (so a root isn't dwarfed by a big leaf): rmin..rmax per depth
+      var lo = n.depth === 0 ? 18 : n.depth === 1 ? 10 : 8, hi = n.depth === 0 ? 30 : n.depth === 1 ? 21 : 17, md = maxByDepth[n.depth] || 0;
+      n.r = md > 0 && n.value !== null ? lo + (hi - lo) * Math.sqrt(Math.max(0, n.value) / md) : base;
       n.expanded = n.children.length > 0 && (prevExpanded ? !!prevExpanded[n.id] : n.depth < initialDepth - 1);
     });
     return { byId: byId, list: list, roots: roots };
@@ -577,7 +583,7 @@
     clearSearchEl.style.display = q ? 'inline' : 'none';
     resultsEl.textContent = ''; resNodes = []; resIdx = -1;
     if (!q) { resultsEl.style.display = 'none'; return; }
-    resNodes = state.list.filter(function (n) { return n.label.toLowerCase().indexOf(q) !== -1 || n.id.toLowerCase().indexOf(q) !== -1; }).slice(0, 8);
+    resNodes = state.list.filter(function (n) { return n.label.toLowerCase().indexOf(q) !== -1; }).slice(0, 8);
     resNodes.forEach(function (n, i) {
       var d = document.createElement('div'); d.className = 'res';
       var t = document.createElement('div'); t.textContent = n.label; d.appendChild(t);
