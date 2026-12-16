@@ -294,11 +294,11 @@
   function fitTarget() {
     var V = state.vis; if (!V.length || !state.w) return null;
     var F = state.focus && state.byId[state.focus];
-    if (F && F.expanded) { var G = [F]; if (F.parent) G.push(F.parent); F.children.forEach(function (c) { if (V.indexOf(c) >= 0) G.push(c); }); V = G.filter(function (n) { return V.indexOf(n) >= 0; }); if (!V.length) V = state.vis; }
+    if (F && F.expanded) { var G = [F]; F.children.forEach(function (c) { if (V.indexOf(c) >= 0) G.push(c); }); V = G.filter(function (n) { return V.indexOf(n) >= 0; }); if (!V.length) V = state.vis; }
     var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     V.forEach(function (n) { x0 = Math.min(x0, n.x - n.r); y0 = Math.min(y0, n.y - n.r - 12); x1 = Math.max(x1, n.x + n.r); y1 = Math.max(y1, n.y + n.r + 16); });
     var bw = Math.max(60, x1 - x0), bh = Math.max(60, y1 - y0), top = 46, pad = 30;
-    var k = Math.max(0.15, Math.min(1.6, Math.min((state.w - pad * 2) / bw, (state.h - top - pad) / bh)));
+    var k = Math.max(0.15, Math.min(F && F.expanded ? 0.9 : 1.6, Math.min((state.w - pad * 2) / bw, (state.h - top - pad) / bh)));
     return { k: k, x: state.w / 2 - ((x0 + x1) / 2) * k, y: top + (state.h - top) / 2 - ((y0 + y1) / 2) * k };
   }
   function easeView() {
