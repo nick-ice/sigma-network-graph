@@ -293,6 +293,8 @@
   // ----------------------------------------------------------------- view
   function fitTarget() {
     var V = state.vis; if (!V.length || !state.w) return null;
+    var F = state.focus && state.byId[state.focus];
+    if (F && F.expanded) { var G = [F]; if (F.parent) G.push(F.parent); F.children.forEach(function (c) { if (V.indexOf(c) >= 0) G.push(c); }); V = G.filter(function (n) { return V.indexOf(n) >= 0; }); if (!V.length) V = state.vis; }
     var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     V.forEach(function (n) { x0 = Math.min(x0, n.x - n.r); y0 = Math.min(y0, n.y - n.r - 12); x1 = Math.max(x1, n.x + n.r); y1 = Math.max(y1, n.y + n.r + 16); });
     var bw = Math.max(60, x1 - x0), bh = Math.max(60, y1 - y0), top = 46, pad = 30;
@@ -426,7 +428,7 @@
 
   function reveal(n) { var c = n, a = n.parent; while (a) { a.expanded = true; var i = a.children.indexOf(c); if (i >= a.shown) a.shown = i + 1; c = a; a = a.parent; } }
 
-  function collapseAll() { state.list.forEach(function (n) { n.expanded = false; }); refresh({}); state.userMoved = false; }
+  function collapseAll() { state.focus = null; state.list.forEach(function (n) { n.expanded = false; }); refresh({}); state.userMoved = false; }
 
   // ------------------------------------------------------------ selection
   var client = (window.SigmaPlugin && window.SigmaPlugin.client) || (window.Sigma && window.Sigma.client) || null;
@@ -588,7 +590,7 @@
       if (wasNode) {
         if (wasNode.isMore) { wasNode.parent.shown += state.opts.maxChildren; refresh({}); return; }
         var already = state.selected === wasNode.id;
-        if (wasNode.children.length) { toggle(wasNode); choose(wasNode.id); }       // select + expand/collapse
+        if (wasNode.children.length) { toggle(wasNode); state.focus = wasNode.expanded ? wasNode.id : (wasNode.parent ? wasNode.parent.id : null); state.userMoved = false; kick(); choose(wasNode.id); }       // select + expand/collapse
         else choose(already ? null : wasNode.id);                                   // leaf: toggle selection
       } else if (wasPan && state.selected !== null) choose(null);                   // background clears selection
     }
@@ -640,7 +642,7 @@
   searchEl.addEventListener('blur', function () { resultsEl.style.display = 'none'; });
   searchEl.addEventListener('focus', function () { if (searchEl.value) runSearch(); });
   clearSearchEl.addEventListener('mousedown', function (e) { e.preventDefault(); searchEl.value = ''; runSearch(); });
-  document.getElementById('fit').addEventListener('click', function () { state.userMoved = false; kick(); });
+  document.getElementById('fit').addEventListener('click', function () { state.focus = null; state.userMoved = false; kick(); });
   document.getElementById('collapse').addEventListener('click', collapseAll);
 
   // ---------------------------------------------------------------- theme
