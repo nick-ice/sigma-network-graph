@@ -1,0 +1,641 @@
+<!DOCTYPE html>
+<!--
+  Network Graph — Sigma custom plugin (@sigmacomputing/plugin)
+
+  Single-file, dependency-free (no d3) force-directed network graph. Reads an
+  edge list (source node, target node, optional weight, optional group) from a
+  bound workbook element.
+
+  Editor-panel contract (names are what the embed spec binds to):
+    source      element   edge-list data element
+    sourceCol   column    "from" node
+    targetCol   column    "to" node
+    weightCol   column    optional edge weight (number)
+    groupCol    column    optional group for coloring the "from" node
+    maxNodes    text      cap on nodes drawn (default 500, keeps top by weight)
+    showLabels  toggle
+    directed    toggle    draw arrowheads
+    selected    variable  (text) written when a node is clicked ('' = cleared)
+    onSelect    action-trigger  fired after `selected` is written
+    onReset     action-effect   workbook -> plugin: clear selection
+
+  Interactions: hover to focus neighbors, click a node to select it (writes the
+  variable + fires the action), click background to clear, drag nodes, wheel to
+  zoom, drag background to pan, double-click background to fit. In-plugin
+  filters: node search and a minimum-edge-weight slider.
+
+  Sigma gotchas encoded here: React is loaded BEFORE the SDK (UMD peer dep),
+  ResizeObserver -> full redraw, synthetic demo data when there is no client or
+  no complete binding.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>Network Graph</title>
+<style>
+  :root { --bg:#ffffff; --fg:#111827; --muted:#6b7280; --panel:rgba(255,255,255,.92); --line:#d1d5db; --accent:#4f6bed; }
+  html, body { margin:0; padding:0; width:100%; height:100%; overflow:hidden; background:var(--bg);
+    font-family:-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; color:var(--fg); }
+  #root { position:relative; width:100%; height:100%; }
+  canvas { position:absolute; inset:0; display:block; cursor:grab; touch-action:none; }
+  canvas.dragging { cursor:grabbing; }
+  canvas.over-node { cursor:pointer; }
+  #bar { position:absolute; top:8px; left:8px; right:8px; display:flex; gap:8px; align-items:center; flex-wrap:wrap; pointer-events:none; }
+  #bar > * { pointer-events:auto; }
+  .ctl { background:var(--panel); border:1px solid var(--line); border-radius:6px; padding:4px 8px; font-size:12px;
+    display:flex; align-items:center; gap:6px; color:var(--fg); }
+  .ctl input[type=text] { border:none; outline:none; background:transparent; color:var(--fg); width:130px; font-size:12px; }
+  .ctl input[type=range] { width:90px; margin:0; }
+  .ctl button { border:none; background:transparent; color:var(--fg); cursor:pointer; font-size:12px; padding:0 2px; }
+  #chip { position:absolute; left:8px; bottom:8px; display:none; }
+  #chip b { max-width:240px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; display:inline-block; vertical-align:bottom; }
+  #hint { position:absolute; right:8px; bottom:8px; font-size:11px; color:var(--muted); background:var(--panel);
+    border:1px solid var(--line); border-radius:6px; padding:3px 8px; display:none; max-width:60%; }
+  #tip { position:absolute; display:none; pointer-events:none; background:#111827; color:#fff; font-size:12px;
+    padding:5px 8px; border-radius:5px; line-height:1.35; white-space:nowrap; z-index:5; }
+</style>
+</head>
+<body>
+<div id="root">
+  <canvas id="cv"></canvas>
+  <div id="bar">
+    <div class="ctl"><span>&#128269;</span><input type="text" id="search" placeholder="Find node…" autocomplete="off"><button id="clearSearch" title="Clear" style="display:none">&#10005;</button></div>
+    <div class="ctl" id="wctl"><span>Min weight</span><input type="range" id="minw" min="0" max="1" step="0.01" value="0"><span id="minwv">0</span></div>
+    <div class="ctl"><button id="fit" title="Fit to view">Fit</button></div>
+  </div>
+  <div class="ctl" id="chip"><span>Selected:</span><b id="chipname"></b><button id="chipx" title="Clear selection">&#10005;</button></div>
+  <div id="hint"></div>
+  <div id="tip"></div>
+</div>
+
+<!-- React MUST load before the SDK: the UMD build dereferences it at load and
+     otherwise throws before assigning `client` (silent fall-through to demo data). -->
+<script crossorigin src="https://unpkg.com/react@18.3.1/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/@sigmacomputing/plugin"></script>
+<script>
+(function () {
+  'use strict';
+
+  var PALETTE = ['#4f6bed','#f59e0b','#10b981','#ef4444','#8b5cf6','#06b6d4','#ec4899','#84cc16','#f97316','#64748b'];
+  var NO_GROUP = '#94a3b8';
+
+  var rootEl = document.getElementById('root');
+  var cv = document.getElementById('cv');
+  var ctx = cv.getContext('2d');
+  var tipEl = document.getElementById('tip');
+  var hintEl = document.getElementById('hint');
+  var searchEl = document.getElementById('search');
+  var clearSearchEl = document.getElementById('clearSearch');
+  var minwEl = document.getElementById('minw');
+  var minwvEl = document.getElementById('minwv');
+  var wctlEl = document.getElementById('wctl');
+  var chipEl = document.getElementById('chip');
+  var chipNameEl = document.getElementById('chipname');
+
+  var state = {
+    nodes: [], edges: [], byId: {}, groups: [], sig: '',
+    alpha: 0, running: false,
+    view: { k: 1, x: 0, y: 0 }, userMoved: false, fittedSettled: false,
+    w: 0, h: 0, dpr: 1,
+    selected: null, hover: null, search: '', minW: 0, maxW: 1,
+    opts: { labels: true, directed: false },
+    cfg: {}, raw: null, colMeta: null,
+    theme: { bg: '#ffffff', fg: '#111827', muted: '#6b7280', dark: false },
+    hint: ''
+  };
+
+  // ---------------------------------------------------------------- synth
+  function synthRows() {
+    var rows = [];
+    var groups = { Sales: ['Ana','Ben','Cara','Dev','Eli','Fay','Gus','Hana','Ivo','Jo'],
+                   Product: ['Kai','Lia','Mo','Nia','Omar','Pia','Quin','Raj','Sue'],
+                   Support: ['Tess','Uma','Vic','Wes','Xi','Yara','Zed'] };
+    var seed = 7;
+    function rnd() { seed = (seed * 16807) % 2147483647; return seed / 2147483647; }
+    Object.keys(groups).forEach(function (g) {
+      var m = groups[g];
+      m.forEach(function (a, i) {
+        for (var j = 0; j < 2; j++) {
+          var b = m[Math.floor(rnd() * m.length)];
+          if (b !== a) rows.push({ s: a, t: b, w: 1 + Math.floor(rnd() * 9), g: g });
+        }
+      });
+    });
+    var all = Object.keys(groups).reduce(function (acc, g) { return acc.concat(groups[g].map(function (n) { return [n, g]; })); }, []);
+    for (var i = 0; i < 14; i++) {
+      var A = all[Math.floor(rnd() * all.length)], B = all[Math.floor(rnd() * all.length)];
+      if (A[0] !== B[0]) rows.push({ s: A[0], t: B[0], w: 1 + Math.floor(rnd() * 4), g: A[1] });
+    }
+    return rows;
+  }
+
+  // ---------------------------------------------------------------- build
+  function build(rows, maxNodes) {
+    var byId = {}, nodes = [], emap = {}, edges = [];
+    function node(id, g) {
+      var n = byId[id];
+      if (!n) {
+        n = byId[id] = { id: id, x: 0, y: 0, vx: 0, vy: 0, deg: 0, wsum: 0, group: g || null, nb: {}, vis: true, fx: null, fy: null, r: 5 };
+        nodes.push(n);
+      } else if (!n.group && g) n.group = g;
+      return n;
+    }
+    rows.forEach(function (r) {
+      if (r.s === null || r.s === undefined || r.t === null || r.t === undefined) return;
+      var s = String(r.s), t = String(r.t);
+      if (s === '' || t === '' || s === t) return;
+      var a = node(s, r.g), b = node(t, null);
+      var key = s + '\u0001' + t;
+      var e = emap[key];
+      if (e) e.w += r.w; else { e = emap[key] = { a: a, b: b, w: r.w, vis: true }; edges.push(e); }
+    });
+    edges.forEach(function (e) { e.a.wsum += e.w; e.b.wsum += e.w; });
+
+    // Cap node count: keep the heaviest nodes.
+    if (maxNodes > 0 && nodes.length > maxNodes) {
+      var keep = {};
+      nodes.slice().sort(function (p, q) { return q.wsum - p.wsum; }).slice(0, maxNodes).forEach(function (n) { keep[n.id] = true; });
+      edges = edges.filter(function (e) { return keep[e.a.id] && keep[e.b.id]; });
+      var used = {};
+      edges.forEach(function (e) { used[e.a.id] = true; used[e.b.id] = true; });
+      nodes = nodes.filter(function (n) { return used[n.id]; });
+      byId = {};
+      nodes.forEach(function (n) { byId[n.id] = n; n.wsum = 0; });
+      edges.forEach(function (e) { e.a.wsum += e.w; e.b.wsum += e.w; });
+    }
+
+    var maxW = 0;
+    edges.forEach(function (e) { e.a.deg++; e.b.deg++; e.a.nb[e.b.id] = true; e.b.nb[e.a.id] = true; if (e.w > maxW) maxW = e.w; });
+    nodes.forEach(function (n, i) {
+      var ang = i * 2.399963, rr = 16 * Math.sqrt(i + 1);
+      n.x = Math.cos(ang) * rr; n.y = Math.sin(ang) * rr;
+      n.r = Math.min(20, 4 + 2.4 * Math.sqrt(n.deg));
+    });
+    var gset = {};
+    nodes.forEach(function (n) { if (n.group) gset[n.group] = true; });
+    state.groups = Object.keys(gset).sort();
+    return { nodes: nodes, edges: edges, byId: byId, maxW: maxW || 1 };
+  }
+
+  function groupColor(g) {
+    if (!g) return NO_GROUP;
+    var i = state.groups.indexOf(g);
+    return PALETTE[(i < 0 ? 0 : i) % PALETTE.length];
+  }
+
+  // ------------------------------------------------------------- simulation
+  function tick() {
+    var a = state.alpha, N = state.nodes, E = state.edges, n = N.length, i, j;
+    for (i = 0; i < n; i++) {
+      var p = N[i];
+      for (j = i + 1; j < n; j++) {
+        var q = N[j];
+        var dx = p.x - q.x, dy = p.y - q.y, d2 = dx * dx + dy * dy;
+        if (d2 < 1) { dx = (Math.random() - 0.5); dy = (Math.random() - 0.5); d2 = 1; }
+        if (d2 > 90000) continue;                      // ignore far pairs (300px)
+        var f = (1400 * a) / d2;
+        var inv = f / Math.sqrt(d2);
+        p.vx += dx * inv; p.vy += dy * inv; q.vx -= dx * inv; q.vy -= dy * inv;
+      }
+    }
+    for (i = 0; i < E.length; i++) {
+      var e = E[i], s = e.a, t = e.b;
+      var ex = t.x - s.x, ey = t.y - s.y, d = Math.sqrt(ex * ex + ey * ey) || 1;
+      var rest = 48 + (s.r + t.r);
+      var k = (d - rest) * 0.04 * a / d;
+      s.vx += ex * k; s.vy += ey * k; t.vx -= ex * k; t.vy -= ey * k;
+    }
+    for (i = 0; i < n; i++) {
+      var m = N[i];
+      m.vx -= m.x * 0.012 * a; m.vy -= m.y * 0.012 * a;
+      if (m.fx !== null) { m.x = m.fx; m.y = m.fy; m.vx = m.vy = 0; continue; }
+      m.vx *= 0.6; m.vy *= 0.6;
+      m.x += m.vx; m.y += m.vy;
+    }
+    state.alpha *= 0.985;
+  }
+
+  function startSim(alpha, prerun) {
+    state.alpha = Math.max(state.alpha, alpha);
+    var i;
+    if (prerun) for (i = 0; i < prerun && state.alpha > 0.03; i++) tick();
+    if (!state.running) { state.running = true; requestAnimationFrame(loop); }
+  }
+
+  function loop() {
+    if (state.alpha > 0.02 || dragNode) {
+      tick(); tick();
+      if (dragNode) state.alpha = Math.max(state.alpha, 0.25);
+      draw();
+      requestAnimationFrame(loop);
+    } else {
+      state.running = false;
+      if (!state.userMoved && !state.fittedSettled) { state.fittedSettled = true; fit(); }
+      draw();
+    }
+  }
+
+  // ----------------------------------------------------------------- view
+  function fit() {
+    var N = state.nodes;
+    if (!N.length || !state.w) return;
+    var x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    N.forEach(function (n) { x0 = Math.min(x0, n.x - n.r); y0 = Math.min(y0, n.y - n.r); x1 = Math.max(x1, n.x + n.r); y1 = Math.max(y1, n.y + n.r); });
+    var bw = Math.max(40, x1 - x0), bh = Math.max(40, y1 - y0);
+    var top = 44, pad = 36;
+    var k = Math.min((state.w - pad * 2) / bw, (state.h - top - pad) / bh);
+    k = Math.max(0.1, Math.min(2.5, k));
+    state.view.k = k;
+    state.view.x = state.w / 2 - ((x0 + x1) / 2) * k;
+    state.view.y = top + (state.h - top) / 2 - ((y0 + y1) / 2) * k;
+    draw();
+  }
+
+  function resize() {
+    var r = rootEl.getBoundingClientRect();
+    var w = Math.max(80, Math.floor(r.width)), h = Math.max(60, Math.floor(r.height));
+    var dpr = window.devicePixelRatio || 1;
+    if (state.w) {  // keep the world point at the center of the view fixed
+      state.view.x += (w - state.w) / 2;
+      state.view.y += (h - state.h) / 2;
+    }
+    var firstSize = !state.w;
+    state.w = w; state.h = h; state.dpr = dpr;
+    cv.width = Math.floor(w * dpr); cv.height = Math.floor(h * dpr);
+    cv.style.width = w + 'px'; cv.style.height = h + 'px';
+    if (firstSize || !state.userMoved) fit(); else draw();   // full redraw every resize
+  }
+
+  // ----------------------------------------------------------------- draw
+  function matchesSearch(n) {
+    return state.search === '' || n.id.toLowerCase().indexOf(state.search) !== -1;
+  }
+
+  function draw() {
+    var T = state.theme, v = state.view;
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+    ctx.clearRect(0, 0, state.w, state.h);
+    ctx.fillStyle = T.bg; ctx.fillRect(0, 0, state.w, state.h);
+    ctx.save();
+    ctx.translate(v.x, v.y); ctx.scale(v.k, v.k);
+
+    var focusId = state.hover || state.selected;
+    var focus = focusId ? state.byId[focusId] : null;
+    var searching = state.search !== '';
+    var maxW = state.maxW;
+
+    function nodeDim(n) {
+      if (!n.vis) return true;
+      if (focus && n !== focus && !focus.nb[n.id]) return true;
+      if (searching && !matchesSearch(n)) return true;
+      return false;
+    }
+
+    // edges
+    var E = state.edges, i;
+    for (i = 0; i < E.length; i++) {
+      var e = E[i];
+      if (!e.vis) continue;
+      var touches = focus && (e.a === focus || e.b === focus);
+      var dim = (focus && !touches) || (searching && (!matchesSearch(e.a) && !matchesSearch(e.b)));
+      var wd = 0.6 + 3.2 * Math.pow(e.w / maxW, 0.6);
+      ctx.lineWidth = (touches ? wd + 0.8 : wd) / Math.max(1, v.k * 0.6);
+      ctx.strokeStyle = touches ? (T.dark ? '#e5e7eb' : '#334155')
+                                : (dim ? (T.dark ? 'rgba(148,163,184,.10)' : 'rgba(100,116,139,.10)')
+                                       : (T.dark ? 'rgba(148,163,184,.45)' : 'rgba(100,116,139,.42)'));
+      ctx.beginPath(); ctx.moveTo(e.a.x, e.a.y); ctx.lineTo(e.b.x, e.b.y); ctx.stroke();
+      if (state.opts.directed && !dim) {
+        var dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, d = Math.sqrt(dx * dx + dy * dy) || 1;
+        var ux = dx / d, uy = dy / d, ah = 7 / Math.max(0.6, v.k * 0.8);
+        var tx = e.b.x - ux * (e.b.r + 1), ty = e.b.y - uy * (e.b.r + 1);
+        ctx.fillStyle = ctx.strokeStyle;
+        ctx.beginPath();
+        ctx.moveTo(tx, ty);
+        ctx.lineTo(tx - ux * ah - uy * ah * 0.45, ty - uy * ah + ux * ah * 0.45);
+        ctx.lineTo(tx - ux * ah + uy * ah * 0.45, ty - uy * ah - ux * ah * 0.45);
+        ctx.closePath(); ctx.fill();
+      }
+    }
+
+    // nodes
+    var N = state.nodes;
+    for (i = 0; i < N.length; i++) {
+      var n = N[i];
+      if (!n.vis) continue;
+      var nd = nodeDim(n);
+      ctx.globalAlpha = nd ? 0.18 : 1;
+      ctx.fillStyle = groupColor(n.group);
+      ctx.beginPath(); ctx.arc(n.x, n.y, n.r, 0, 6.2832); ctx.fill();
+      var isSel = state.selected === n.id;
+      if (isSel || n === focus || (searching && matchesSearch(n))) {
+        ctx.lineWidth = (isSel ? 3 : 2) / v.k;
+        ctx.strokeStyle = T.fg;
+        ctx.stroke();
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // labels (constant on-screen size)
+    if (state.opts.labels) {
+      var showAll = N.length <= 40 || v.k >= 1.6;
+      var cut = 0;
+      if (!showAll) {
+        var degs = N.map(function (m) { return m.deg; }).sort(function (a, b) { return b - a; });
+        cut = degs[Math.min(degs.length - 1, Math.floor(degs.length * 0.12))];
+      }
+      var fs = 11 / v.k;
+      ctx.font = fs + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+      ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+      for (i = 0; i < N.length; i++) {
+        var m = N[i];
+        if (!m.vis) continue;
+        var hi = (focus && (m === focus || focus.nb[m.id])) || (searching && matchesSearch(m)) || state.selected === m.id;
+        if (!(showAll || m.deg >= cut || hi)) continue;
+        if (nodeDim(m)) continue;
+        ctx.fillStyle = T.fg;
+        ctx.fillText(m.id, m.x, m.y + m.r + 2 / v.k);
+      }
+    }
+    ctx.restore();
+  }
+
+  // ------------------------------------------------------------ filtering
+  function applyWeightFilter() {
+    var min = state.minW;
+    state.edges.forEach(function (e) { e.vis = e.w >= min; });
+    if (min <= 0) { state.nodes.forEach(function (n) { n.vis = true; }); return; }
+    var seen = {};
+    state.edges.forEach(function (e) { if (e.vis) { seen[e.a.id] = true; seen[e.b.id] = true; } });
+    state.nodes.forEach(function (n) { n.vis = !!seen[n.id]; });
+  }
+
+  function fmtNum(x) { return Number(x).toLocaleString(undefined, { maximumFractionDigits: 2 }); }
+
+  function setHint(text) {
+    state.hint = text || '';
+    hintEl.textContent = state.hint;
+    hintEl.style.display = state.hint ? 'block' : 'none';
+  }
+
+  function updateChip() {
+    if (state.selected) {
+      chipNameEl.textContent = state.selected;
+      chipEl.style.display = 'flex';
+    } else chipEl.style.display = 'none';
+  }
+
+  // ------------------------------------------------------- apply data/rows
+  function applyRows(rows, maxNodes, force) {
+    var sig = maxNodes + '|' + rows.length + '|' + rows.map(function (r) { return r.s + '>' + r.t + ':' + r.w + ':' + (r.g || ''); }).join(';');
+    if (!force && sig === state.sig) { draw(); return; }      // same data re-pushed: keep layout & view
+    state.sig = sig;
+    var g = build(rows, maxNodes);
+    state.nodes = g.nodes; state.edges = g.edges; state.byId = g.byId; state.maxW = g.maxW;
+    minwEl.max = String(g.maxW); minwEl.step = String(Math.max(0.01, g.maxW / 100));
+    if (state.minW > g.maxW) state.minW = 0;
+    minwEl.value = String(state.minW); minwvEl.textContent = fmtNum(state.minW);
+    wctlEl.style.display = g.maxW > 1 || state.minW > 0 ? 'flex' : 'none';
+    applyWeightFilter();
+    state.userMoved = false; state.fittedSettled = false;
+    startSim(1, g.nodes.length <= 300 ? 140 : 50);
+    fit();
+    updateChip();
+  }
+
+  function rebuildFromRaw() {
+    var cfg = state.cfg, raw = state.raw;
+    var maxNodes = parseInt(cfg.maxNodes, 10); if (!(maxNodes > 0)) maxNodes = 500;
+    if (cfg.source && raw && cfg.sourceCol && cfg.targetCol && raw[cfg.sourceCol] && raw[cfg.targetCol]) {
+      var S = raw[cfg.sourceCol], T = raw[cfg.targetCol];
+      var Wc = cfg.weightCol && raw[cfg.weightCol], Gc = cfg.groupCol && raw[cfg.groupCol];
+      var rows = [];
+      for (var i = 0; i < S.length; i++) {
+        var w = Wc ? Number(Wc[i]) : 1;
+        rows.push({ s: S[i], t: T[i], w: isFinite(w) && w > 0 ? w : (Wc ? 0 : 1), g: Gc && Gc[i] !== null && Gc[i] !== undefined ? String(Gc[i]) : null });
+      }
+      rows = rows.filter(function (r) { return r.w > 0; });
+      applyRows(rows, maxNodes, false);
+      setHint(rows.length ? '' : 'No rows for this selection.');
+      return;
+    }
+    var missing = !cfg.source ? 'Demo data — choose a data source in the editor panel.'
+                : (!cfg.sourceCol ? 'Demo data — choose a Source Node column.'
+                : (!cfg.targetCol ? 'Demo data — choose a Target Node column.' : 'Demo data — waiting for data…'));
+    applyRows(synthRows(), 500, false);
+    setHint(missing);
+  }
+
+  // -------------------------------------------------------------- selection
+  var client = (window.SigmaPlugin && window.SigmaPlugin.client) || (window.Sigma && window.Sigma.client) || null;
+
+  function choose(id) {
+    state.selected = id;
+    updateChip(); draw();
+    if (client && state.cfg.selected) {
+      try {
+        client.config.setVariable(state.cfg.selected, id === null ? '' : String(id));   // the WHAT ('' clears, not null)
+        if (state.cfg.onSelect) client.config.triggerAction(state.cfg.onSelect);          // the REACT-NOW
+      } catch (e) { /* standalone / not wired */ }
+    }
+  }
+
+  function unwrapVariable(raw) {
+    if (raw === null || raw === undefined) return null;
+    if (typeof raw !== 'object') return raw;
+    if (raw.defaultValue && raw.defaultValue.value !== undefined) return raw.defaultValue.value;
+    if (raw.value !== undefined) return raw.value;
+    return null;
+  }
+
+  // ----------------------------------------------------------- pointer input
+  var dragNode = null, panning = false, moved = 0, last = { x: 0, y: 0 }, downOnNode = null;
+
+  function toWorld(px, py) { return { x: (px - state.view.x) / state.view.k, y: (py - state.view.y) / state.view.k }; }
+  function pos(ev) { var r = cv.getBoundingClientRect(); return { x: ev.clientX - r.left, y: ev.clientY - r.top }; }
+
+  function nodeAt(px, py) {
+    var w = toWorld(px, py), N = state.nodes;
+    for (var i = N.length - 1; i >= 0; i--) {
+      var n = N[i]; if (!n.vis) continue;
+      var dx = n.x - w.x, dy = n.y - w.y, rr = n.r + 3 / state.view.k;
+      if (dx * dx + dy * dy <= rr * rr) return n;
+    }
+    return null;
+  }
+
+  function showTip(n, px, py) {
+    if (!n) { tipEl.style.display = 'none'; return; }
+    var vis = 0; state.edges.forEach(function (e) { if (e.vis && (e.a === n || e.b === n)) vis++; });
+    tipEl.textContent = '';
+    var b = document.createElement('b'); b.textContent = n.id; tipEl.appendChild(b);
+    var d = document.createElement('div');
+    d.textContent = (n.group ? n.group + ' · ' : '') + vis + ' connection' + (vis === 1 ? '' : 's') + ' · weight ' + fmtNum(n.wsum);
+    tipEl.appendChild(d);
+    tipEl.style.display = 'block';
+    var x = px + 14, y = py + 14;
+    if (x + tipEl.offsetWidth > state.w - 4) x = px - tipEl.offsetWidth - 10;
+    if (y + tipEl.offsetHeight > state.h - 4) y = py - tipEl.offsetHeight - 10;
+    tipEl.style.left = Math.max(2, x) + 'px'; tipEl.style.top = Math.max(2, y) + 'px';
+  }
+
+  cv.addEventListener('pointerdown', function (ev) {
+    var p = pos(ev); moved = 0; last = p;
+    downOnNode = nodeAt(p.x, p.y);
+    cv.setPointerCapture(ev.pointerId);
+    if (downOnNode) { dragNode = downOnNode; } else { panning = true; cv.classList.add('dragging'); }
+  });
+
+  cv.addEventListener('pointermove', function (ev) {
+    var p = pos(ev), dx = p.x - last.x, dy = p.y - last.y;
+    if (dragNode) {
+      moved += Math.abs(dx) + Math.abs(dy);
+      if (moved > 4) {
+        var w = toWorld(p.x, p.y);
+        dragNode.fx = w.x; dragNode.fy = w.y; dragNode.x = w.x; dragNode.y = w.y;
+        state.userMoved = true;
+        if (!state.running) { state.running = true; requestAnimationFrame(loop); }
+      }
+      last = p; return;
+    }
+    if (panning) {
+      moved += Math.abs(dx) + Math.abs(dy);
+      state.view.x += dx; state.view.y += dy; state.userMoved = true; last = p; draw(); return;
+    }
+    var n = nodeAt(p.x, p.y);
+    var id = n ? n.id : null;
+    cv.classList.toggle('over-node', !!n);
+    if (id !== state.hover) { state.hover = id; draw(); }
+    showTip(n, p.x, p.y);
+  });
+
+  function endPointer(ev) {
+    var wasNode = dragNode, wasPan = panning;
+    if (wasNode) { wasNode.fx = null; wasNode.fy = null; }
+    dragNode = null; panning = false; cv.classList.remove('dragging');
+    if (moved <= 4) {
+      if (wasNode) choose(state.selected === wasNode.id ? null : wasNode.id);   // click node toggles selection
+      else if (wasPan && state.selected !== null) choose(null);                  // click background clears
+    }
+  }
+  cv.addEventListener('pointerup', endPointer);
+  cv.addEventListener('pointercancel', endPointer);
+  cv.addEventListener('pointerleave', function () { if (!dragNode && !panning) { state.hover = null; tipEl.style.display = 'none'; draw(); } });
+  cv.addEventListener('dblclick', function (ev) { var p = pos(ev); if (!nodeAt(p.x, p.y)) { state.userMoved = false; fit(); } });
+
+  cv.addEventListener('wheel', function (ev) {
+    ev.preventDefault();
+    var p = pos(ev), v = state.view;
+    var k2 = Math.max(0.1, Math.min(6, v.k * Math.exp(-ev.deltaY * 0.0015)));
+    var wx = (p.x - v.x) / v.k, wy = (p.y - v.y) / v.k;
+    v.k = k2; v.x = p.x - wx * k2; v.y = p.y - wy * k2;
+    state.userMoved = true; draw();
+  }, { passive: false });
+
+  // ------------------------------------------------------------ toolbar
+  searchEl.addEventListener('input', function () {
+    state.search = searchEl.value.trim().toLowerCase();
+    clearSearchEl.style.display = state.search ? 'inline' : 'none';
+    draw();
+  });
+  searchEl.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' && state.search) {
+      var hit = state.nodes.filter(function (n) { return n.vis && matchesSearch(n); })[0];
+      if (hit) choose(hit.id);
+    }
+  });
+  clearSearchEl.addEventListener('click', function () { searchEl.value = ''; searchEl.dispatchEvent(new Event('input')); });
+  minwEl.addEventListener('input', function () {
+    state.minW = Number(minwEl.value) || 0; minwvEl.textContent = fmtNum(state.minW);
+    applyWeightFilter();
+    if (state.selected && state.byId[state.selected] && !state.byId[state.selected].vis) choose(null);
+    draw();
+  });
+  document.getElementById('fit').addEventListener('click', function () { state.userMoved = false; fit(); });
+  document.getElementById('chipx').addEventListener('click', function () { choose(null); });
+
+  // --------------------------------------------------------------- theme
+  function parseColor(c) {
+    ctx.fillStyle = '#ffffff'; ctx.fillStyle = c;
+    var s = ctx.fillStyle, m;
+    if ((m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(s))) return [parseInt(m[1], 16), parseInt(m[2], 16), parseInt(m[3], 16)];
+    if ((m = /^rgba?\((\d+),\s*(\d+),\s*(\d+)/.exec(s))) return [+m[1], +m[2], +m[3]];
+    return [255, 255, 255];
+  }
+  function setTheme(bg) {
+    if (!bg || typeof bg !== 'string') return;
+    var c = parseColor(bg), lum = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]) / 255, dark = lum < 0.5;
+    state.theme = { bg: bg, dark: dark, fg: dark ? '#f3f4f6' : '#111827', muted: dark ? '#9ca3af' : '#6b7280' };
+    var st = document.documentElement.style;
+    st.setProperty('--bg', bg); st.setProperty('--fg', state.theme.fg); st.setProperty('--muted', state.theme.muted);
+    st.setProperty('--panel', dark ? 'rgba(31,41,55,.92)' : 'rgba(255,255,255,.92)');
+    st.setProperty('--line', dark ? '#4b5563' : '#d1d5db');
+    draw();
+  }
+
+  // ------------------------------------------------------- Sigma wiring
+  function unsubSafe(f) { if (typeof f === 'function') { try { f(); } catch (e) {} } }
+
+  if (client) {
+    client.config.configureEditorPanel([
+      { name: 'source', type: 'element' },
+      { name: 'sourceCol', type: 'column', source: 'source', allowMultiple: false, label: 'Source Node' },
+      { name: 'targetCol', type: 'column', source: 'source', allowMultiple: false, label: 'Target Node' },
+      { name: 'weightCol', type: 'column', source: 'source', allowMultiple: false, allowedTypes: ['number', 'integer'], label: 'Edge Weight (optional)' },
+      { name: 'groupCol', type: 'column', source: 'source', allowMultiple: false, label: 'Group / Color (optional)' },
+      { name: 'maxNodes', type: 'text', label: 'Max nodes', defaultValue: '500' },
+      { name: 'showLabels', type: 'toggle', label: 'Show labels', defaultValue: true },
+      { name: 'directed', type: 'toggle', label: 'Show direction arrows', defaultValue: false },
+      { name: 'selected', type: 'variable', label: 'Selected node (text control)', allowedTypes: ['text'] },
+      { name: 'onSelect', type: 'action-trigger', label: 'On node select' },
+      { name: 'onReset', type: 'action-effect', label: 'Clear selection (from workbook)' }
+    ]);
+
+    var curSource = null, unsubData = null;
+    var curVarId = null, unsubVar = null;
+    var curEffectId = null, unsubEffect = null;
+
+    client.config.subscribe(function (cfg) {
+      cfg = cfg || {};
+      state.cfg = cfg;
+      state.opts.labels = cfg.showLabels !== false;
+      state.opts.directed = cfg.directed === true;
+
+      if (cfg.selected !== curVarId) {
+        unsubSafe(unsubVar); unsubVar = null; curVarId = cfg.selected || null;
+        if (curVarId) {
+          unsubVar = client.config.subscribeToWorkbookVariable(curVarId, function (raw) {
+            var val = unwrapVariable(raw);
+            val = (val === null || val === undefined || val === '') ? null : String(val);
+            if (val !== state.selected) { state.selected = val; updateChip(); draw(); }
+          });
+        }
+      }
+      if (cfg.onReset !== curEffectId) {
+        unsubSafe(unsubEffect); unsubEffect = null; curEffectId = cfg.onReset || null;
+        if (curEffectId) unsubEffect = client.config.registerEffect(curEffectId, function () { choose(null); });
+      }
+      if (cfg.source !== curSource) {
+        unsubSafe(unsubData); unsubData = null; curSource = cfg.source || null; state.raw = null;
+        if (curSource) {
+          unsubData = client.elements.subscribeToElementData(curSource, function (data) {
+            state.raw = data; try { rebuildFromRaw(); } catch (e) { setHint('Error: ' + e.message); }
+          });
+        }
+      }
+      rebuildFromRaw();
+    });
+
+    try {
+      Promise.resolve(client.style.get()).then(function (s) { if (s) setTheme(s.backgroundColor); });
+      client.style.subscribe(function (s) { if (s) setTheme(s.backgroundColor); });
+    } catch (e) { /* older SDK */ }
+  }
+
+  // ---------------------------------------------------- boot + resize
+  new ResizeObserver(function () { resize(); }).observe(rootEl);   // full redraw on every resize
+  resize();
+  rebuildFromRaw();    // immediate demo paint (standalone preview / pre-data placeholder)
+})();
+</script>
+</body>
+</html>
